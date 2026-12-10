@@ -780,7 +780,10 @@ def load_comment_for(brand: str, view_date: date) -> str:
 
 
 def save_comment_for(brand: str, view_date: date, comment: str):
-    # 코멘트(소재 해석)는 사람 판단이 필요한 영역이라 자동 생성하지 않고 마케터가 직접 작성해 저장한다.
+    # 코멘트(소재 해석)는 원래 사람 판단 영역이라 자동 생성하지 않았지만, 2026-12-10 사용자 요청으로
+    # 새로고침 시 자동 초안을 생성하도록 변경했다 — 아래 generate_comment_draft() 참고. 이 함수는
+    # 자동 생성분/수동 작성분 구분 없이 그대로 저장하고, 대시보드의 "코멘트 작성/수정" 폼으로 언제든
+    # 덮어쓸 수 있다.
     COMPETITOR_DIR.mkdir(parents=True, exist_ok=True)
     df = (
         pd.read_csv(COMPETITOR_COMMENTS_CSV, encoding="utf-8-sig", keep_default_na=False)
@@ -795,6 +798,62 @@ def save_comment_for(brand: str, view_date: date, comment: str):
         "updated_at": datetime.now().isoformat(timespec="seconds"),
     }])], ignore_index=True)
     df.to_csv(COMPETITOR_COMMENTS_CSV, index=False, encoding="utf-8-sig")
+
+
+COMMENT_DRAFT_PROMPT = """\
+아래는 경쟁사 브랜드검색(네이버) 광고 메인 비주얼 이미지입니다. 하단 썸네일 3개는 보지 말고,
+좌측 메인 이미지(모델/제품 비주얼)와 우측 헤드카피만 근거로 삼아 이 소재에 대한 코멘트를
+한 문장으로 작성하세요.
+
+스타일 규칙(반드시 준수):
+- 길이: 한 문장, 공백 포함 70자 내외
+- 형식: "[메인 비주얼 묘사], [헤드카피 핵심 메시지]를 강조" 또는 이와 유사한 한 절 구조
+- 헤드카피의 이벤트명/시즌명은 작은따옴표('')로 인용
+- 하단 3개 썸네일 캡션 내용은 언급하지 말 것
+- 수치(할인율 등)는 꼭 필요한 경우에만, 헤드카피에 있는 그대로만 사용
+- 코멘트 문장만 출력 (설명, 따옴표로 감싸기, 줄바꿈 금지)
+
+브랜드: {brand}
+"""
+
+
+def _get_anthropic_api_key() -> str:
+    try:
+        key = st.secrets.get("ANTHROPIC_API_KEY", "")
+        if key:
+            return key
+    except Exception:
+        pass
+    return os.environ.get("ANTHROPIC_API_KEY", "")
+
+
+def generate_comment_draft(image_path: Path, brand: str) -> str:
+    # 코멘트 자동 초안 생성 (2026-12-10). 키가 없거나 호출이 실패하면 조용히 빈 문자열을 반환해,
+    # 지금까지처럼 "코멘트 작성/수정" 폼에서 수동 작성하는 경로가 항상 살아있게 한다.
+    api_key = _get_anthropic_api_key()
+    if not api_key or not image_path.is_file():
+        return ""
+    try:
+        import base64
+        import anthropic
+
+        media_type = "image/png" if image_path.suffix.lower() == ".png" else "image/jpeg"
+        image_b64 = base64.standard_b64encode(image_path.read_bytes()).decode("utf-8")
+        client = anthropic.Anthropic(api_key=api_key)
+        resp = client.messages.create(
+            model="claude-sonnet-4-5",
+            max_tokens=200,
+            messages=[{
+                "role": "user",
+                "content": [
+                    {"type": "image", "source": {"type": "base64", "media_type": media_type, "data": image_b64}},
+                    {"type": "text", "text": COMMENT_DRAFT_PROMPT.format(brand=brand)},
+                ],
+            }],
+        )
+        return "".join(block.text for block in resp.content if block.type == "text").strip()
+    except Exception:
+        return ""
 
 
 COMPETITOR_ARCHIVE_CSV = COMPETITOR_DIR / "archive_weeks.csv"
@@ -914,6 +973,13 @@ def page_competitor():
                 st.rerun()
 
         current_comment = load_comment_for(brand, view_date)
+        if not current_comment and not brand_df.empty:
+            pc_rows = brand_df[brand_df["slot"] == "브랜드검색 PC"]
+            if not pc_rows.empty and pc_rows.iloc[0]["image_file"]:
+                draft = generate_comment_draft(COMPETITOR_IMG_DIR / pc_rows.iloc[0]["image_file"], brand)
+                if draft:
+                    save_comment_for(brand, view_date, draft)
+                    current_comment = draft
         if current_comment:
             st.markdown(
                 f'<div class="comment-box"><span class="comment-label">코멘트</span>{html_lib.escape(current_comment)}</div>',
