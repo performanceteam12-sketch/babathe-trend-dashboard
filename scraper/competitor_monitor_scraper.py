@@ -14,6 +14,8 @@
 """
 
 import argparse
+import base64
+import os
 import re
 import sys
 import urllib.parse
@@ -28,6 +30,58 @@ ROOT = Path(__file__).resolve().parent.parent
 IMG_DIR = ROOT / "data" / "competitor_monitor" / "images"
 CSV_PATH = ROOT / "data" / "competitor_monitor" / "competitor_monitor.csv"
 KEYWORDS_CSV_PATH = ROOT / "data" / "competitor_monitor" / "keywords.csv"
+COMMENTS_CSV_PATH = ROOT / "data" / "competitor_monitor" / "comments.csv"
+
+COMMENT_PROMPT = """\
+아래는 경쟁사 브랜드검색(네이버) 광고 메인 비주얼 이미지입니다. 하단 썸네일 3개는 보지 말고,
+좌측 메인 이미지(모델/제품 비주얼)와 우측 헤드카피만 근거로 삼아 이 소재에 대한 코멘트를
+한 문장으로 작성하세요.
+
+스타일 규칙(반드시 준수):
+- 길이: 한 문장, 공백 포함 70자 내외
+- 형식: "[메인 비주얼 묘사], [헤드카피 핵심 메시지]를 강조" 또는 이와 유사한 한 절 구조
+- 헤드카피의 이벤트명/시즌명은 작은따옴표('')로 인용
+- 하단 3개 썸네일 캡션 내용은 언급하지 말 것
+- 수치(할인율 등)는 꼭 필요한 경우에만, 헤드카피에 있는 그대로만 사용
+- 코멘트 문장만 출력 (설명, 따옴표로 감싸기, 줄바꿈 금지)
+
+브랜드: {brand}
+"""
+
+
+def generate_comment(image_path: Path, brand: str) -> str | None:
+    # 코멘트는 사람 검수가 필요한 "해석" 영역이라 프로젝트 CLAUDE.md에서 블라인드 자동 발송을
+    # 금지하지만, 사용자가 명시적으로 "새로고침할 때마다 코멘트도 자동으로 작성해 달라"고 요청해
+    # (2026-12-10) 여기서는 모델이 생성한 초안을 comments.csv에 자동 저장한다. 사람은 대시보드의
+    # "코멘트 작성/수정" 폼에서 언제든 덮어쓸 수 있다 — 자동 생성값은 최종본이 아니라 초안 취급.
+    api_key = os.environ.get("ANTHROPIC_API_KEY")
+    if not api_key:
+        return None
+    try:
+        import anthropic
+    except ImportError:
+        return None
+
+    media_type = "image/png" if image_path.suffix.lower() == ".png" else "image/jpeg"
+    image_b64 = base64.standard_b64encode(image_path.read_bytes()).decode("utf-8")
+
+    try:
+        client = anthropic.Anthropic(api_key=api_key)
+        resp = client.messages.create(
+            model="claude-sonnet-4-5",
+            max_tokens=200,
+            messages=[{
+                "role": "user",
+                "content": [
+                    {"type": "image", "source": {"type": "base64", "media_type": media_type, "data": image_b64}},
+                    {"type": "text", "text": COMMENT_PROMPT.format(brand=brand)},
+                ],
+            }],
+        )
+        text = "".join(block.text for block in resp.content if block.type == "text").strip()
+        return text or None
+    except Exception:
+        return None
 
 BRANDS = ["더한섬닷컴", "SSF", "W컨셉", "미샤", "잇미샤", "온앤온", "바바더닷컴"]
 # **2026-09-04: '신세계V' → 'SSF'로 교체** (사용자 요청, 차주 월요일 실행부터 적용). 브랜드검색은
@@ -195,7 +249,7 @@ MOBILE_UA = (
 )
 
 
-def save_row(rows: list, brand: str, slot: str, image_bytes: bytes, run_date: date, ext: str = ".png"):
+def save_row(rows: list, brand: str, slot: str, image_bytes: bytes, run_date: date, ext: str = ".png") -> str:
     IMG_DIR.mkdir(parents=True, exist_ok=True)
     filename = f"{uuid.uuid4().hex}{ext}"
     (IMG_DIR / filename).write_bytes(image_bytes)
@@ -206,6 +260,7 @@ def save_row(rows: list, brand: str, slot: str, image_bytes: bytes, run_date: da
         "image_file": filename,
         "uploaded_at": datetime.now().isoformat(timespec="seconds"),
     })
+    return filename
 
 
 def clear_slot(rows: list, brand: str, slot: str, run_date: date):
@@ -274,7 +329,7 @@ def extract_keywords_from_box(box_element, brand: str) -> list[str]:
     return keywords[:6]
 
 
-def capture_naver(page, brand: str, rows: list, run_date: date, log: list, kw_map: dict) -> set[str]:
+def capture_naver(page, brand: str, rows: list, run_date: date, log: list, kw_map: dict, pc_image_map: dict | None = None) -> set[str]:
     # 반환값(캠페인 시그니처)은 capture_naver_mobile()이 "PC와 같은 캠페인인지" 비교하는 데 쓴다 —
     # 네이버 브랜드검색은 PC/모바일이 서로 다른 세션이라 광고가 독립적으로 로테이션되므로, 우연히
     # 같은 캠페인이 뜨지 않으면 서로 다른 소재가 캡처될 수 있다 (사용자 피드백, 2026-07-31).
@@ -285,7 +340,9 @@ def capture_naver(page, brand: str, rows: list, run_date: date, log: list, kw_ma
         page.wait_for_timeout(1500)
         clip = {"x": 145, "y": 145, "width": 690, "height": 395}
         img = page.screenshot(clip=clip)
-        save_row(rows, brand, "브랜드검색 PC", img, run_date)
+        filename = save_row(rows, brand, "브랜드검색 PC", img, run_date)
+        if pc_image_map is not None:
+            pc_image_map[brand] = filename
         log.append(f"[OK] {brand} · 브랜드검색 PC")
 
         try:
@@ -561,6 +618,7 @@ def run(brands: list[str], run_date: date) -> list[str]:
     rows = []
     log = []
     kw_map: dict = {}
+    pc_image_map: dict = {}
     with sync_playwright() as p:
         # GitHub Actions 러너의 기본 headless Chromium은 Meta 쪽에서 자동화 트래픽으로 감지되거나
         # (navigator.webdriver=true) 접속 지역대가 달라 쿠키 동의 배너가 뜨는 등, 로컬/인터랙티브
@@ -577,7 +635,7 @@ def run(brands: list[str], run_date: date) -> list[str]:
             locale="ko-KR",
         )
         for brand in brands:
-            pc_signature = capture_naver(page, brand, rows, run_date, log, kw_map)
+            pc_signature = capture_naver(page, brand, rows, run_date, log, kw_map, pc_image_map)
             capture_naver_mobile(browser, brand, rows, run_date, log, kw_map, pc_signature)
             capture_meta(page, brand, rows, run_date, log)
         browser.close()
@@ -618,6 +676,34 @@ def run(brands: list[str], run_date: date) -> list[str]:
         kw_combined.to_csv(KEYWORDS_CSV_PATH, index=False, encoding="utf-8-sig")
         for brand, kws in kw_map.items():
             log.append(f"[INFO] {brand} · 키워드 {len(kws)}개 추출: {', '.join(sorted(kws))}")
+
+    if pc_image_map:
+        if not os.environ.get("ANTHROPIC_API_KEY"):
+            log.append("[INFO] ANTHROPIC_API_KEY 미설정 — 코멘트 자동 생성 건너뜀 (대시보드에서 수동 작성 가능)")
+        comments_existing = pd.read_csv(COMMENTS_CSV_PATH, encoding="utf-8-sig", keep_default_na=False) if COMMENTS_CSV_PATH.exists() else pd.DataFrame(
+            columns=["date", "brand", "comment", "updated_at"]
+        )
+        already_commented = set(zip(comments_existing["date"], comments_existing["brand"])) if not comments_existing.empty else set()
+        comment_rows = []
+        for brand, filename in pc_image_map.items():
+            # 이 날짜에 이미 코멘트가 있으면(수동 작성분 포함) 자동 생성으로 덮어쓰지 않는다.
+            if (run_date.isoformat(), brand) in already_commented:
+                continue
+            comment = generate_comment(IMG_DIR / filename, brand)
+            if comment:
+                comment_rows.append({
+                    "date": run_date.isoformat(),
+                    "brand": brand,
+                    "comment": comment,
+                    "updated_at": datetime.now().isoformat(timespec="seconds"),
+                })
+                log.append(f"[OK] {brand} · 코멘트 자동 생성")
+            else:
+                log.append(f"[INFO] {brand} · 코멘트 자동 생성 실패 (대시보드에서 수동 작성 가능)")
+        if comment_rows:
+            COMMENTS_CSV_PATH.parent.mkdir(parents=True, exist_ok=True)
+            comments_combined = pd.concat([comments_existing, pd.DataFrame(comment_rows)], ignore_index=True)
+            comments_combined.to_csv(COMMENTS_CSV_PATH, index=False, encoding="utf-8-sig")
 
     return log
 

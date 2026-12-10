@@ -1,3 +1,4 @@
 streamlit>=1.38
 pandas>=2.2
 playwright>=1.47
+anthropic>=0.40
